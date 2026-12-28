@@ -2,7 +2,7 @@
 # Stage 1: Build Dependencies
 # ============================
 ARG PHP_VERSION=8.2
-FROM php:${PHP_VERSION}-cli-buster AS builder
+FROM php:${PHP_VERSION}-cli-bookworm AS builder
 
 LABEL maintainer="Délcio Cabanga <delcio_cabanga@outlook.com>"
 
@@ -24,6 +24,8 @@ RUN apt-get update && \
         curl \
         wget \
         libcurl4-openssl-dev \
+        libc-ares-dev \
+        libicu-dev \
         ca-certificates \
         libmemcached-dev \
         libz-dev \
@@ -57,12 +59,15 @@ RUN docker-php-ext-configure gd \
         bcmath curl mbstring xml pcntl sockets \
         exif gd intl opcache
 
-# Install Swoole
-RUN printf "yes\nyes\nyes\nyes\n" | pecl install swoole-5.1.1 && \
+# Install Swoole.
+# Keep enable-swoole-pgsql="no": with it, pdo_pgsql only works inside a coroutine and
+# artisan commands fail with "could not send startup packet: Resource temporarily unavailable".
+# MySQL uses mysqlnd, which needs no extra driver.
+RUN pecl install -D 'enable-sockets="yes" enable-openssl="yes" enable-mysqlnd="yes" enable-swoole-curl="yes" enable-cares="yes" enable-brotli="yes" enable-swoole-pgsql="no" enable-swoole-sqlite="no"' swoole-5.1.1 && \
     echo "extension=swoole.so" > /usr/local/etc/php/conf.d/swoole.ini
 
 # Install Composer globally
-RUN curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
 
 # Set working directory for dependencies installation
 WORKDIR /var/www
@@ -76,7 +81,7 @@ RUN composer install --no-interaction --prefer-dist --optimize-autoloader --no-d
 # ============================
 # Stage 2: Production Runtime
 # ============================
-FROM php:${PHP_VERSION}-cli-buster AS production
+FROM php:${PHP_VERSION}-cli-bookworm AS production
 
 LABEL maintainer="Délcio Cabanga <delcio_cabanga@outlook.com>"
 
@@ -110,7 +115,7 @@ RUN apt-get update && \
         libjpeg62-turbo \
         libpng16-16 \
         libfreetype6 \
-        libwebp6 \
+        libwebp7 \
         libonig5 \
         libzip4 \
         libsqlite3-0 \
@@ -121,7 +126,10 @@ RUN apt-get update && \
         libpcre3 \
         libzstd1 \
         libbrotli1 \
-        libssl1.1 \
+        libssl3 \
+        libcurl4 \
+        libc-ares2 \
+        libicu72 \
         tzdata \
         procps \
         zip unzip && \

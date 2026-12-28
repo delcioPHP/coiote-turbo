@@ -2,6 +2,7 @@
 
 namespace Cabanga\CoioteTurbo\Commands;
 
+use Cabanga\CoioteTurbo\Core\CoroutineRuntime;
 use Cabanga\CoioteTurbo\Queue\WorkerLoop;
 use Illuminate\Console\Command;
 use Illuminate\Container\Container;
@@ -156,7 +157,7 @@ class WorkCommand extends Command
             // Uses the default queue name, or the one passed via --queue option
             $queueName = $this->option('queue') ?: 'default';
 
-            $size = $connection->size($queueName);
+            $size = CoroutineRuntime::run(fn () => $connection->size($queueName));
 
             // Restore the original socket timeout
             ini_set('default_socket_timeout', $originalTimeout);

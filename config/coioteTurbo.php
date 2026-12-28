@@ -195,24 +195,12 @@ return [
     | State Flushing
     |--------------------------------------------------------------------------
     |
-    | A list of Laravel services that should be "forgotten" and re-instantiated
-    | between each request to prevent memory leaks and state contamination.
+    | Every request already runs on its own copy of the application, with auth,
+    | session, cookies, locale, config and facades reset. List here only the
+    | services of your own (or of packages) that must be rebuilt per request.
     |
     */
     'flush' => [
-        // Core Laravel Services
-        'auth',
-        'translator',
-        'session',
-        'session.store',
-        'view',
-        'view.finder',
-        'events',
-        'router',
-        'routes',
-        'url',
-        'redirect',
-        'request',
-        'blade.compiler',
+        // 'my.stateful.service',
     ],
 ];

@@ -2,9 +2,11 @@
 
 namespace Cabanga\CoioteTurbo\Scheduler;
 
+use Cabanga\CoioteTurbo\Core\CoroutineRuntime;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Contracts\Foundation\Application;
 use Swoole\Process;
+use Swoole\Runtime;
 use Swoole\Timer;
 use Throwable;
 
@@ -81,6 +83,11 @@ class SchedulerLoop
             $this->log('info', 'Shutdown signal received, stopping scheduler timer...');
             Timer::clearAll();
         });
+
+        // Timer callbacks are coroutines; PostgreSQL needs its hook enabled in them.
+        if (CoroutineRuntime::hasPgsqlHook()) {
+            Runtime::enableCoroutine(SWOOLE_HOOK_PDO_PGSQL);
+        }
 
         // Tick every 60 seconds to run the scheduler.
         // The process will keep running as long as there are active timers.

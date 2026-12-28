@@ -1,6 +1,9 @@
 <?php
 namespace Cabanga\CoioteTurbo\Queue;
 
+use Cabanga\CoioteTurbo\Core\CoroutineRuntime;
+use Cabanga\CoioteTurbo\Core\DatabaseGuard;
+use Cabanga\CoioteTurbo\Core\Sandbox;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Queue\WorkerOptions;
 use Illuminate\Queue\QueueManager;
@@ -54,7 +57,9 @@ class WorkerLoop
             $this->app['log']->info("Worker starting with connection: {$connectionName}, queue: {$queue}");
 
             // Start the main processing loop.
-            $worker->runNextJobLoop($connectionName, $queue, $this->gatherWorkerOptions());
+            CoroutineRuntime::run(
+                fn () => $worker->runNextJobLoop($connectionName, $queue, $this->gatherWorkerOptions())
+            );
 
         } catch (Throwable $e) {
             $this->app['log']->error('Worker loop crashed: ' . $e->getMessage(), [
@@ -74,7 +79,10 @@ class WorkerLoop
         // After every job, flush the application state to prevent memory leaks.
         $worker->afterJobProcessedCallback = function () {
             try {
-                \Cabanga\CoioteTurbo\Core\AppFlusher::flush($this->app);
+                DatabaseGuard::reset($this->app);
+                Sandbox::flushState($this->app);
+                \Illuminate\Support\Facades\Facade::clearResolvedInstances();
+                $this->app->forgetScopedInstances();
             } catch (Throwable $e) {
                 $this->app['log']->warning('Failed to flush app state: ' . $e->getMessage());
             }

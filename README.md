@@ -52,7 +52,7 @@ fi
 
 
 # Install PHP 8.2 and common Laravel extensions
-sudo apt install -y php8.2 php8.2-cli php8.2-common php8.2-mbstring php8.2-xml php8.2-curl php8.2-mysql php8.2-sqlite3 php8.2-zip php8.2-bcmath php8.2-intl php8.2-opcache php8.2-readline php-pear php-dev unzip curl git zlib1g-dev
+sudo apt install -y php8.2 php8.2-cli php8.2-common php8.2-mbstring php8.2-xml php8.2-curl php8.2-mysql php8.2-pgsql php8.2-sqlite3 php8.2-zip php8.2-bcmath php8.2-intl php8.2-opcache php8.2-readline php-pear php8.2-dev unzip curl git zlib1g-dev libssl-dev libcurl4-openssl-dev libc-ares-dev libbrotli-dev
 
 # Install Composer (if not present)
 if ! command -v composer &> /dev/null; then
@@ -61,13 +61,15 @@ if ! command -v composer &> /dev/null; then
 fi
 
 # Ensure PECL is available
-sudo apt install -y php-pear php-dev
+sudo apt install -y php-pear php8.2-dev
 
 # Uninstall any existing Swoole
 sudo pecl uninstall swoole || true
 
-# Install Swoole 5.1.1 with zlib and OpenSSL support
-sudo pecl install swoole-5.1.1 --enable-openssl --with-zlib
+# Install Swoole 5.1.1 (MySQL through mysqlnd, without the PostgreSQL and SQLite coroutine drivers)
+cd /tmp && pecl download swoole-5.1.1 && tar xzf swoole-5.1.1.tgz && cd swoole-5.1.1
+phpize && ./configure --enable-openssl --enable-sockets --enable-mysqlnd --enable-swoole-curl --enable-cares --enable-brotli && make -j"$(nproc)"
+sudo make install
 
 # Add Swoole to php.ini if not already present
 PHP_INI=$(php --ini | grep "Loaded Configuration" | awk '{print $NF}')
@@ -75,11 +77,23 @@ if ! grep -q "extension=swoole" "$PHP_INI"; then
   echo "extension=swoole" | sudo tee -a "$PHP_INI"
 fi
 
-# Confirm Swoole + zlib is active
-php --ri swoole | grep zlib
+# Confirm Swoole is active; this must print nothing
+php --ri swoole | grep -i coroutine_pgsql
 
 
 ```
+
+### PostgreSQL and MySQL
+
+Build Swoole **without** `enable-swoole-pgsql`. A Swoole built with it replaces the `pdo_pgsql` driver, which then only works inside a coroutine, so `php artisan` commands (`cache:clear`, `migrate`, ...) fail with:
+
+```
+SQLSTATE[08006] [7] could not send startup packet: Resource temporarily unavailable
+```
+
+To fix an existing installation, build Swoole again with the commands in the install script above, check that `php --ri swoole | grep -i pgsql` prints nothing, and restart the server. MySQL needs no special option: `pdo_mysql` uses `mysqlnd`.
+
+Each worker handles one request at a time and keeps its own database connection, so keep the number of HTTP and queue workers below the database `max_connections`.
 
 ## Installation (Coiote Turbo)
 
@@ -199,7 +213,7 @@ Uncomment or adjust commands based on the desired process:
 ```bash
 # Build with default PHP version (8.2)
 docker build -t your-app-name .
-docker run -p 9000:9000 your-app-name
+docker run -p 9000:9000 -e COIOTE_HOST=0.0.0.0 your-app-name
 ```
 
 ## License

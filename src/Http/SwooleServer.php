@@ -2,11 +2,15 @@
 namespace Cabanga\CoioteTurbo\Http;
 
 use Illuminate\Contracts\Foundation\Application;
+use Swoole\Coroutine;
+use Swoole\Coroutine\Channel;
 use Swoole\Http\Server;
 use Swoole\Http\Request as SwooleRequest;
 use Swoole\Http\Response as SwooleResponse;
-use Cabanga\CoioteTurbo\Core\AppFlusher;
+use Cabanga\CoioteTurbo\Core\CoroutineRuntime;
+use Cabanga\CoioteTurbo\Core\DatabaseGuard;
 use Cabanga\CoioteTurbo\Core\RequestBridge;
+use Cabanga\CoioteTurbo\Core\Sandbox;
 use Illuminate\Contracts\Http\Kernel as HttpKernel;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
@@ -36,6 +40,13 @@ class SwooleServer
      * @var HttpKernel|null
      */
     protected ?HttpKernel $kernel = null;
+
+    /**
+     * One request at a time per worker: the Laravel application and its database
+     * connections are shared, so two coroutines must never use them together.
+     * @var Channel|null
+     */
+    protected ?Channel $gate = null;
 
     /**
      * Optional metrics for performance monitoring.
@@ -99,8 +110,10 @@ class SwooleServer
             'compression_level' => $this->config['compression_level'] ?? 1,
 
             // Coroutine and Hooking Settings
-            'enable_coroutine' => $this->config['enable_coroutine'] ?? true,
-            'hook_flags' => $this->config['hook_flags'] ?? SWOOLE_HOOK_ALL,
+            // The hooked pdo_pgsql driver only works inside a coroutine.
+            'enable_coroutine' => CoroutineRuntime::hasPgsqlHook()
+                || filter_var($this->config['enable_coroutine'] ?? true, FILTER_VALIDATE_BOOL),
+            'hook_flags' => CoroutineRuntime::hookFlags($this->config['hook_flags'] ?? SWOOLE_HOOK_ALL),
 
             // Protocol and Static Handler Settings
             'open_http2_protocol' => $this->config['open_http2_protocol'] ?? false,
@@ -175,8 +188,15 @@ class SwooleServer
      */
     protected function onWorkerStart(Server $server, int $workerId): void
     {
+        // Requests that arrive during the warm-up wait at the gate.
+        if (Coroutine::getCid() > 0) {
+            $this->gate = new Channel(1);
+            $this->gate->push(true);
+        }
+
         // Pre-warm the HTTP Kernel instance for this worker to reuse across requests.
         $this->kernel = $this->app->make(HttpKernel::class);
+        Sandbox::warm($this->app);
 
         // Log worker start.
         $this->app['log']->debug("Worker {$workerId} started and kernel pre-warmed.");
@@ -184,7 +204,10 @@ class SwooleServer
         // Worker 0 can be used for special, one-time initialization tasks.
         if ($workerId === 0) {
             $this->initializeWorkerZeroTasks();
+            DatabaseGuard::reset($this->app);
         }
+
+        $this->gate?->pop();
     }
 
     /**
@@ -236,8 +259,14 @@ class SwooleServer
     protected function onRequest(SwooleRequest $req, SwooleResponse $res): void
     {
         $startTime = microtime(true);
+        $this->gate?->push(true);
+
+        $sandbox = null;
 
         try {
+            // Each request works on its own copy of the application.
+            $sandbox = Sandbox::create($this->app);
+
             // Convert the Swoole request to a Laravel request.
             $request = RequestBridge::convert($req);
 
@@ -251,15 +280,27 @@ class SwooleServer
             // Terminate the request using the same kernel instance.
             $kernel->terminate($request, $response);
 
+            // A cached controller would keep this request's dependencies.
+            if (($route = $request->route()) && method_exists($route, 'flushController')) {
+                $route->flushController();
+            }
+
         } catch (Throwable $e) {
             $this->handleError($res, $e);
         } finally {
-            // MANDATORY CLEANUP to prevent memory leaks between requests.
-            AppFlusher::flush($this->app);
+            // MANDATORY CLEANUP so nothing reaches the next request.
+            try {
+                DatabaseGuard::reset($this->app);
+                if ($sandbox !== null) {
+                    Sandbox::release($this->app, $sandbox);
+                }
 
-            // Record metrics if enabled.
-            if ($this->config['enable_metrics'] ?? false) {
-                $this->recordMetrics($startTime);
+                // Record metrics if enabled.
+                if ($this->config['enable_metrics'] ?? false) {
+                    $this->recordMetrics($startTime);
+                }
+            } finally {
+                $this->gate?->pop();
             }
         }
     }
@@ -271,10 +312,17 @@ class SwooleServer
      */
     protected function sendOptimizedResponse(SwooleResponse $res, $response): void
     {
-        // Set all headers from the Laravel response.
-        foreach ($response->headers->allPreserveCase() as $name => $values) {
+        // Set all headers from the Laravel response, except cookies.
+        foreach ($response->headers->allPreserveCaseWithoutCookies() as $name => $values) {
             $headerValue = is_array($values) ? implode(', ', $values) : $values;
             $res->header($name, $headerValue);
+        }
+
+        // Each cookie needs its own Set-Cookie line: a comma-joined line is read as one
+        // broken cookie. Swoole writes one line per array item.
+        $cookies = array_map('strval', $response->headers->getCookies());
+        if ($cookies !== []) {
+            $res->header('Set-Cookie', $cookies);
         }
 
         // Set the HTTP status code.

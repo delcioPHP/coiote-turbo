@@ -5,6 +5,7 @@ use Cabanga\CoioteTurbo\Core\CoroutineRuntime;
 use Cabanga\CoioteTurbo\Core\DatabaseGuard;
 use Cabanga\CoioteTurbo\Core\Sandbox;
 use Illuminate\Contracts\Foundation\Application;
+use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Queue\WorkerOptions;
 use Illuminate\Queue\QueueManager;
 use Illuminate\Contracts\Events\Dispatcher;
@@ -53,6 +54,7 @@ class WorkerLoop
             $queue = $this->options['queue'] ?? $this->app['config']['queue.connections.'.$connectionName.'.queue'] ?? 'default';
 
             $this->configureWorkerCallbacks($worker);
+            $this->logFailedJobs();
 
             $this->app['log']->info("Worker starting with connection: {$connectionName}, queue: {$queue}");
 
@@ -76,10 +78,14 @@ class WorkerLoop
      */
     protected function configureWorkerCallbacks(TurboWorker $worker): void
     {
+        // What a job changes with config() or setLocale() must not reach the next one.
+        $config = clone $this->app['config'];
+
         // After every job, flush the application state to prevent memory leaks.
-        $worker->afterJobProcessedCallback = function () {
+        $worker->afterJobProcessedCallback = function () use ($config) {
             try {
                 DatabaseGuard::reset($this->app);
+                $this->app->instance('config', clone $config);
                 Sandbox::flushState($this->app);
                 \Illuminate\Support\Facades\Facade::clearResolvedInstances();
                 $this->app->forgetScopedInstances();
@@ -105,6 +111,21 @@ class WorkerLoop
 
             return false;
         };
+    }
+
+    /**
+     * Store failed jobs, as "queue:work" does, so they can be listed and retried.
+     */
+    protected function logFailedJobs(): void
+    {
+        $this->app['events']->listen(JobFailed::class, function (JobFailed $event) {
+            $this->app['queue.failer']->log(
+                $event->connectionName,
+                $event->job->getQueue(),
+                $event->job->getRawBody(),
+                $event->exception
+            );
+        });
     }
 
     /**
